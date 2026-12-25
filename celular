@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""Painel do celular via adb (so leitura).
+Uso: celular [segundos] | celular --once | celular --demo (mostra a animacao)"""
+import math, re, shutil, signal, subprocess, sys, threading, time
+from collections import deque
+
+CMD = r'''echo @up; cat /proc/uptime /proc/loadavg
+echo @stat; head -1 /proc/stat
+echo @mem; cat /proc/meminfo
+echo @net; cat /proc/net/dev
+echo @bat; dumpsys battery
+echo @therm; dumpsys thermalservice
+echo @df; df -k /data
+echo @wifi; cmd wifi status
+echo @ping; ping -c 1 -W 1 8.8.8.8
+echo @top; top -b -n 1 -m 6 -o %CPU,RES,NAME -s 1
+echo @fim'''
+Z, B = '\033[0m', '\033[1m'
+fg = lambda c: '\033[38;2;%d;%d;%dm' % c
+# cores com significado: verde = tranquilo, amarelo = atencao, vermelho = problema
+OSSO, TEXTO, FRACO, LINHA = (236, 230, 216), (208, 205, 198), (146, 142, 135), (54, 53, 51)
+VERDE, AMBAR, BRASA, LILAS = (120, 200, 110), (245, 190, 65), (255, 82, 58), (205, 140, 215)
+NOMES = {'system_server': 'Sistema Android', 'surfaceflinger': 'Desenho da tela', 'com.android.systemui': 'Barra e notificações', 'com.miui.home': 'Tela inicial',
+         'com.whatsapp': 'WhatsApp', 'com.instagram.android': 'Instagram', 'com.facebook.katana': 'Facebook', 'com.facebook.orca': 'Messenger', 'org.telegram.messenger': 'Telegram',
+         'com.android.chrome': 'Chrome', 'com.brave.browser': 'Brave', 'com.google.android.youtube': 'YouTube', 'com.google.android.apps.youtube.music': 'YouTube Music', 'com.spotify.music': 'Spotify',
+         'com.google.android.gms': 'Serviços do Google', 'com.android.vending': 'Play Store', 'com.android.thememanager': 'Temas', 'com.google.android.apps.photos': 'Google Fotos', 'com.miui.gallery': 'Galeria',
+         'com.google.android.apps.messaging': 'Mensagens', 'com.android.phone': 'Telefone (rede móvel)', 'com.miui.securitycenter': 'Segurança Xiaomi', 'com.miui.msa.global': 'Anúncios da Xiaomi (msa)',
+         'com.google.android.inputmethod.latin': 'Teclado', 'com.android.settings': 'Configurações', 'com.android.bluetooth': 'Bluetooth', 'com.google.android.bluetooth': 'Bluetooth', 'com.activision.callofduty.shooter': 'Call of Duty',
+         'com.roblox.client': 'Roblox', 'com.mojang.minecraftpe': 'Minecraft', 'com.discord': 'Discord', 'com.itau': 'Itaú', 'com.bradesco': 'Bradesco', 'com.nu.production': 'Nubank', 'com.android.camera': 'Câmera',
+         'com.google.android.providers.media.module': 'Leitor de fotos e vídeos', 'com.google.android.googlequicksearchbox': 'Google', 'com.android.updater': 'Atualização do sistema', 'adbd': 'Conexão com o computador'}
+def apelido(n):
+    b = n.split(':')[0].split(' ')[0]
+    if b in NOMES: return NOMES[b]
+    if n.startswith('['): return 'Núcleo do sistema ' + n
+    if 'dex2oat' in n: return 'Otimizando apps'
+    return n
+STATUS = {'2': 'carregando', '3': 'em uso', '4': 'sem carregar', '5': 'cheia'}
+ANSI = re.compile(r'\033\[[0-9;]*m')
+down_h, up_h, cpu_h = deque(maxlen=200), deque(maxlen=200), deque(maxlen=200)
+
+# ---------- desenho ----------
+def mix(a, b, t): return tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+def cor(t, c): return f'{fg(c)}{t}{Z}'
+def vis(t): return len(ANSI.sub('', t))
+def fit(t, w):
+    """Corta ou completa para exatamente w colunas, sem contar cores."""
+    out, n, i = '', 0, 0
+    while i < len(t) and n < w:
+        m = ANSI.match(t, i)
+        if m: out += m.group(); i = m.end()
+        else: out += t[i]; n += 1; i += 1
+    return out + Z + ' ' * (w - n)
+def nivel(v, a, b):
+    """Cor continua: verde longe do limite, amarelo em a, laranja no meio do caminho, vermelho em b."""
+    pts = [(a - (b - a) * .8, VERDE), (a, AMBAR), ((a + b) / 2, (255, 135, 55)), (b, BRASA)]
+    if v <= pts[0][0]: return VERDE
+    for (x, c), (y, d) in zip(pts, pts[1:]):
+        if v < y: return mix(c, d, (v - x) / (y - x))
+    return BRASA
+def rate(x): return f'{x / 1e6:.1f} MB/s' if x >= 1e6 else f'{x / 1e3:.0f} KB/s'
+def titulo(t, extra, w):
+    e = B + cor(t, OSSO) + '  ' + extra; return fit(e + ' ' + cor('─' * max(0, w - vis(e) - 1), LINHA), w)
+def area(h, w, alt, teto, cores, escala=None):
+    """Grafico de area: cada coluna e uma leitura, a mais nova a direita."""
+    if escala:
+        g = area(h, w - 5, alt, teto, cores); m = alt // 2 if alt > 3 else -1
+        return [cor(f'{escala[0] if i == 0 else escala[2] if i == alt - 1 else escala[1] if i == m else "":>3} ' + '│', FRACO) + l for i, l in enumerate(g)]
+    h = list(h)[-w:]; vz = w - len(h); out = []
+    for l in range(alt - 1, -1, -1):
+        s = cor(('·' if l == 0 else ' ') * vz, LINHA); c = cores(l / max(1, alt - 1)); s += fg(c)
+        for x in h:
+            q = round(min(1, x / teto) * alt * 8) - l * 8; s += ' ▁▂▃▄▅▆▇█'[max(1 if l == 0 else 0, min(8, q))]
+        out.append(s + Z)
+    return out
+def fio(p, w, c):
+    n = round(max(0, min(1, p)) * w); return cor('█' * n, c) + cor('█' * (w - n), LINHA)
+
+# ---------- leitura ----------
+def adb(*a, t=20): return subprocess.run(['adb', *a], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=t)
+def read():
+    r = adb('shell', CMD)
+    if '@fim' not in r.stdout: raise RuntimeError('leitura incompleta')
+    s, k = {}, None
+    for l in r.stdout.splitlines():
+        if re.fullmatch(r'@[a-z]+', l): k = l[1:]; s[k] = []
+        elif k: s[k].append(l)
+    s = {k: '\n'.join(v) for k, v in s.items()}
+    s['t'] = float(s['up'].split()[0]); return s
+def estado():
+    """device, unauthorized, offline ou '' (nenhum aparelho)."""
+    st = [l.split()[1] for l in adb('devices', t=10).stdout.splitlines()[1:] if len(l.split()) > 1 and l[0] != '*']
+    return 'device' if 'device' in st else st[0] if st else ''
+def num(p, t, d=None):
+    m = re.search(p, t, re.M); return float(m.group(1)) if m else d
+def net(s):
+    rx = tx = 0
+    for l in s['net'].splitlines():
+        n, _, v = l.partition(':'); v = v.split()
+        if re.match(r'(wlan|ccmni|rmnet)\w*\d', n.strip()) and len(v) > 8: rx += int(v[0]); tx += int(v[8])
+    return rx, tx
+def taxas(a, s):
+    dt = max(s['t'] - a['t'], .1); (r0, t0), (r1, t1) = net(a), net(s)
+    down_h.append(max(0, r1 - r0) / dt); up_h.append(max(0, t1 - t0) / dt); cpu_h.append(cpu(a, s))
+
+# ---------- painel ----------
+def cpu(a, s):
+    x, y = ([int(i) for i in q['stat'].split()[1:9]] for q in (a, s)); d = [j - i for i, j in zip(x, y)]; tot = max(1, sum(d))
+    return max(0, 100 * (tot - d[3] - d[4]) / tot)
+def painel(a, s, modelo, cols, rows=40):
+    W = max(40, min(cols - 1, 190)); duas = W >= 84; G = 3; g = 2**20
+    L = (W - G) // 2 if duas else W; D = W - G - L if duas else W
+    ex = lambda t: cor(t, FRACO); esp = ' ' * G
+    m = {k: int(v) for k, v in re.findall(r'^(\w+):\s+(\d+)', s['mem'], re.M)}
+    u = m['MemTotal'] - m['MemAvailable']; st0 = m.get('SwapTotal', 0); sw = st0 - m.get('SwapFree', 0)
+    f = s['df'].splitlines()[-1].split(); us, li = int(f[2]), int(f[3])
+    lv = num(r'^\s+level: (\d+)', s['bat'], 0); st = STATUS.get(str(int(num(r'^\s+status: (\d)', s['bat'], 0))), '')
+    up = int(s['t']); esq = B + cor(modelo.upper(), OSSO) + '  ' + cor('●', VERDE) + ex(' conectado')
+    dr = ex(f'ligado há {up // 86400}d {up % 86400 // 3600}h  ') + cor(time.strftime('%H:%M:%S'), TEXTO)
+    o = [esq + ' ' * max(1, W - vis(esq) - vis(dr)) + dr, None, '']; avisos = []
+    nc = 4 if duas else 2; linhas_fixas = 3 + (1 if duas else 2) + 1 + 4 * (4 // nc) + 3 * (4 // nc) + 1 + 1
+    h = max(2, min(8, (rows - linhas_fixas - 5) // (1 if duas else 2)))
+    # graficos
+    p = cpu(a, s); hd = h - h // 2
+    gc = [titulo('PROCESSADOR', B + cor(f'{p:.0f}%  {("tranquilo", "trabalhando", "ocupado", "no limite")[sum(p >= x for x in (40, 65, 85))]}', nivel(p, 65, 85)), L)]
+    gc += area(cpu_h, L, h, 100, lambda q: nivel(q * 100, 65, 90), ('100', '50', '0'))
+    pg = num(r'time=([\d.]+)', s['ping']); rs = num(r'RSSI: (-\d+)', s['wifi'])
+    q = 'forte' if rs and rs >= -60 else 'médio' if rs and rs >= -72 else 'fraco'
+    wf = f'wi-fi {q}' if rs and rs > -127 else 'sem wi-fi'
+    ping = cor(f'{pg:.0f} ms', nivel(pg, 80, 200)) + ('' if D < 76 else '  ' + cor(wf, {'forte': VERDE, 'médio': AMBAR}.get(q, BRASA) if rs and rs > -127 else FRACO)) if pg is not None else cor('sem resposta', BRASA)
+    gr = [titulo('INTERNET', B + cor(f'↓ baixa {rate(down_h[-1])}', VERDE) + '  ' + B + cor(f'↑ envia {rate(up_h[-1])}', LILAS) + ex('  resposta ') + ping, D)]
+    gr += area(down_h, D, hd, max(max(down_h), 1e4), lambda q: VERDE) + (area(up_h, D, h // 2, max(max(up_h), 1e4), lambda q: LILAS) if h // 2 else [])
+    o += [i + esp + j for i, j in zip(gc, gr)] if duas else gc + gr
+    o.append('')
+    # medidores
+    cw = (W - G * (nc - 1)) // nc
+    def grade(cel):
+        for i in range(0, len(cel), nc):
+            for l in zip(*cel[i:i + nc]): o.append(fit(esp.join(fit(x, cw) for x in l), W))
+            o.append('')
+    def medidor(n, v, p, c, d): return [fit(cor(n, FRACO), cw - len(v)) + B + cor(v, c), fio(p / 100, cw, c), ex(d)]
+    pm, ps, pd = 100 * u / m['MemTotal'], 100 * sw / max(1, st0), 100 * us / (us + li)
+    grade([medidor('MEMÓRIA', f'{pm:.0f}%', pm, nivel(pm, 80, 92), f'{u / g:.1f} de {m["MemTotal"] / g:.1f} GB'),
+           medidor('MEMÓRIA EXTRA', f'{ps:.0f}%', ps, nivel(ps, 75, 90), f'{sw / g:.1f} GB em uso'),
+           medidor('ARMAZENAMENTO', f'{pd:.0f}%', pd, nivel(pd, 80, 92), f'{li / g:.0f} GB livres'),
+           medidor('BATERIA', f'{lv:.0f}%', lv, nivel(100 - lv, 70, 88), st)])
+    cur = s['therm'].split('Current temperatures from HAL:')[-1]
+    T = {k: float(v) for v, k in re.findall(r'Temperature\{mValue=([\d.]+), mType=\d+, mName=(\w+)', cur)}
+    T['BATTERY'] = num(r'^\s+temperature: (\d+)', s['bat'], 0) / 10; cel = []
+    for k, n, q, z in (('CPU', 'CALOR CPU', 70, 85), ('GPU', 'CALOR VÍDEO', 70, 85), ('SKIN', 'CALOR NA MÃO', 40, 43), ('BATTERY', 'CALOR BATERIA', 40, 45)):
+        cel.append(medidor(n, f'{T[k]:.0f}°C {("normal", "quente", "muito quente")[(T[k] >= q) + (T[k] >= z)]}' if k in T else '--', (T.get(k, 20) - 20) / (z + 5 - 20) * 100, nivel(T.get(k, 0), q, z), '')[:2])
+    grade(cel)
+    for v, a, b, x in ((p, 65, 85, f'processador em {p:.0f}%'), (pm, 80, 92, 'memória cheia'), (pd, 80, 92, 'pouco espaço'), (T.get('CPU', 0), 70, 85, 'processador quente'), (T.get('SKIN', 0), 40, 43, 'celular quente'), (T['BATTERY'], 40, 45, 'bateria quente')):
+        if v >= a: avisos.append((v >= b, x))
+    if lv <= 30: avisos.append((lv <= 15, f'bateria em {lv:.0f}%' + (', carregando' if st == 'carregando' else '')))
+    if pg is None: avisos.append((True, 'sem internet'))
+    elif pg >= 200: avisos.append((False, 'internet lenta'))
+    avisos.sort(reverse=True); c = VERDE if not avisos else BRASA if avisos[0][0] else AMBAR
+    selo = ' TUDO TRANQUILO ' if not avisos else ' PROBLEMA ' if avisos[0][0] else ' ATENÇÃO '
+    o[1] = '\033[48;2;%d;%d;%dm' % c + fg((20, 20, 20)) + B + selo + Z + ' ' + cor(' · '.join(x for _, x in avisos) or 'nada precisa da sua atenção agora', c)
+    # processos
+    ts = int(num(r'Thermal Status: (\d)', s['therm'], 0))
+    o.append(titulo('QUEM ESTÁ USANDO O PROCESSADOR', ex('100% = 1 dos 8 núcleos') + (cor(f'  calor limitando desempenho (nível {ts})', BRASA) if ts else ''), W)); pr = []
+    for l in s['top'].splitlines():
+        q = l.split(None, 2)
+        if len(q) == 3 and re.fullmatch(r'[\d.]+', q[0]) and q[2].strip() != 'top': pr.append((float(q[0]), q[1], q[2].strip()))
+    nw = max(16, min(52, W - 40)); bw = max(6, W - nw - 18)
+    for c, mem, n in pr[:5]:
+        k = nivel(c, 100, 250); o.append(fit(cor(apelido(n)[:nw - 1], TEXTO), nw) + cor(f'{c:4.0f}% ', k) + ex(f'{mem:>6}  ') + fio(c / 400, bw, k))
+    return [fit(l, W) for l in o]
+
+# ---------- caveira fumante ----------
+FR, gcache = 120, {}
+RAZAO = 2.6                                   # largura em letras para cada linha de altura
+def raiva_cpu(p): return sum(p >= x for x in (25, 45, 65, 85))
+def suave(a, b, t): t = max(0, min(1, (t - a) / (b - a))); return t * t * (3 - 2 * t)
+def caveira_px(f, rows, nv=0):
+    """Cabeca de caveira em 130x100 unidades. nv (0 a 4) = quanto esta fumando."""
+    H, Wd, Q = rows * 2, round(rows * RAZAO), 3; k = H * Q / 100; gw, gh = Wd * Q, H * Q
+    buf = [[None] * gw for _ in range(gh)]; pi2 = 2 * math.pi; t = f / FR
+    def paint(x0, y0, x1, y1, dentro, c):
+        for j in range(max(0, int(y0 * k)), min(gh, int(y1 * k) + 2)):
+            y = (j + .5) / k; lin = buf[j]
+            for i in range(max(0, int(x0 * k)), min(gw, int(x1 * k) + 2)):
+                x = (i + .5) / k
+                if dentro(x, y): lin[i] = c(x, y) if callable(c) else c
+    def el(cx, cy, rx, ry, c): paint(cx - rx, cy - ry, cx + rx, cy + ry, lambda x, y: ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 <= 1, c)
+    def poly(p, c):
+        def d(x, y):
+            s = False
+            for (a, b), (e, g) in zip(p, p[1:] + p[:1]):
+                if (b > y) != (g > y) and x < (e - a) * (y - b) / (g - b) + a: s = not s
+            return s
+        paint(min(a for a, _ in p), min(b for _, b in p), max(a for a, _ in p), max(b for _, b in p), d, c)
+    trag = (1, 2, 3, 4, 6)[nv]; q = (t * trag) % 1                       # tragadas por ciclo
+    puxa = suave(.08, .2, q) - suave(.36, .44, q); solta = suave(.48, .56, q) - suave(.84, .98, q)
+    X, dy = 56, math.sin(pi2 * t * 2) * .6 - puxa * .8 + 2; mand = 1 + solta * 3.5
+    TONS = [(232, 226, 210), (205, 198, 182), (170, 163, 150), (128, 123, 116), (84, 82, 82)]; NEG, NEG2 = (14, 15, 19), (34, 35, 41)
+    def osso(x, y):
+        v = ((x - X + 14) / 34) ** 2 * .8 + ((y - 34 - dy) / 46) ** 2 * .9 + (x - X) / 90
+        return TONS[max(0, min(4, int(v * 3.6 + ((int(x * k / Q) + int(y * k / Q)) % 2) * .35)))]
+    # mandibula, cranio, macas do rosto e maxilar
+    m = dy + mand
+    poly([(X - 20, 66 + dy), (X - 18, 80 + m), (X - 12, 90 + m), (X - 5, 93 + m), (X + 5, 93 + m), (X + 12, 90 + m), (X + 18, 80 + m), (X + 20, 66 + dy)], lambda x, y: osso(x, y - 6))
+    el(X, 34 + dy, 32, 27, osso); poly([(X - 31, 40 + dy), (X - 25, 58 + dy), (X + 25, 58 + dy), (X + 31, 40 + dy)], osso)
+    for s in (-1, 1): el(X + s * 19, 59 + dy, 8.5, 6, osso); el(X + s * 23, 69 + dy, 4.5, 6, NEG); el(X + s * 31, 47 + dy, 3, 6, NEG2)
+    poly([(X - 17, 58 + dy), (X + 17, 58 + dy), (X + 14, 73 + dy), (X - 14, 73 + dy)], osso)
+    # orbitas fundas, com uma brasa la dentro
+    for s in (-1, 1):
+        ox, oy = X + s * 12.5, 46 + dy
+        poly([(ox - s * 9.5, oy - 4), (ox - s * 3, oy - 8.5), (ox + s * 7, oy - 9), (ox + s * 10, oy - 2), (ox + s * 7, oy + 7), (ox - s * 2, oy + 9), (ox - s * 9, oy + 4)], NEG2)
+        el(ox, oy, 8, 7.4, NEG); br = 1.2 + nv * .55 + puxa * .8
+        el(ox - s, oy + 1, br + 1.3, br + 1.3, (92, 30, 18)); el(ox - s, oy + 1, br, br, BRASA)
+        if nv >= 2: el(ox - s, oy + 1, br * .45, br * .45, (255, 214, 140))
+    poly([(X, 53 + dy), (X - 5, 63 + dy), (X - 1, 62 + dy), (X, 60 + dy), (X + 1, 62 + dy), (X + 5, 63 + dy)], NEG)
+    # dentes
+    poly([(X - 14, 71 + dy), (X + 14, 71 + dy), (X + 13, 78 + m), (X - 13, 78 + m)], NEG)
+    for i in range(-3, 4):
+        a = X + i * 4; w = 1.6
+        paint(a - w, 68 + dy, a + w, 74.3 + dy - abs(i) * .3, lambda x, y, a=a: abs(x - a) <= w and y <= 74.3 + dy - abs(i) * .3, TONS[0] if i < 1 else TONS[1] if i < 3 else TONS[2])
+        if abs(i) < 3: paint(a - w, 75 + m, a + w, 81 + m, lambda x, y, a=a: abs(x - a) <= w and y >= 75 + m, TONS[1] if i < 1 else TONS[2])
+    for p in ([(X + 9, 9), (X + 12, 15), (X + 8, 19), (X + 13, 25)], [(X + 8, 19), (X + 3, 23)]):  # rachadura
+        for (a, b), (c, d) in zip(p, p[1:]):
+            for i in range(9): el(a + (c - a) * i / 8, b + (d - b) * i / 8 + dy, .7, .7, TONS[4])
+    # cigarros: queimam, encurtam e sao trocados
+    cig = [(9, -7), (5, -26), (10, 14), (-9, 187), (-5, 206)][:(1, 1, 2, 3, 5)[nv]]; pontas = []; pares = (1, 1, 2, 2, 3)[nv]
+    for i, (sx, gr) in enumerate(cig):
+        ang = math.radians(gr + math.sin(pi2 * t * 2 + i) * 1.5 - puxa * 3 * (1 if gr < 90 else -1)); ca, sa = math.cos(ang), math.sin(ang)
+        qm = (t * pares + i * .37) % 1; comp = 38 - 21 * qm; x0, y0 = X + sx, 75 + dy + mand * .5
+        def loc(x, y, x0=x0, y0=y0, ca=ca, sa=sa): return (x - x0) * ca + (y - y0) * sa, -(x - x0) * sa + (y - y0) * ca
+        def papel(x, y, loc=loc, comp=comp):
+            u, v = loc(x, y)
+            if u < 10: return (196, 128, 70) if v < .6 else (150, 92, 50)
+            if u > comp - 1.8: return (150, 148, 146)
+            if u > comp - 5: return mix((205, 62, 30), (255, 190, 90), puxa * (.6 + .4 * math.sin(u * 3 + f)))
+            return (238, 236, 230) if v < .6 else (184, 182, 180)
+        x1, y1 = x0 + ca * comp, y0 + sa * comp
+        paint(min(x0, x1) - 4, min(y0, y1) - 4, max(x0, x1) + 4, max(y0, y1) + 4, lambda x, y, loc=loc, comp=comp: 0 <= loc(x, y)[0] <= comp and abs(loc(x, y)[1]) <= 2.3, papel)
+        pontas.append((x1, y1))
+        cz = (t * 6 + i * .3) % 1
+        if nv >= 1 and cz < .5: el(x1 + 1, y1 + 3 + 40 * cz * cz * 2, .9, .9, (150, 148, 146))
+    # fumaca: bolhas suaves somadas em um campo de densidade
+    atras = [[0.0] * Wd for _ in range(H)]; frente = [[0.0] * Wd for _ in range(H)]; e = H / 100
+    def bolha(campo, x, y, r, d):
+        for j in range(max(0, int((y - r) * e)), min(H, int((y + r) * e) + 1)):
+            for i in range(max(0, int((x - r) * e)), min(Wd, int((x + r) * e) + 1)):
+                z = 1 - (((i + .5) / e - x) ** 2 + ((j + .5) / e - y) ** 2) / (r * r)
+                if z > 0: campo[j][i] += d * z
+    N, vel = (9, 12, 14, 16, 18)[nv], (3, 4, 5, 6, 8)[nv]
+    for c, (px, py) in enumerate(pontas):
+        for i in range(N):
+            z = (t * vel + i / N + c * .13) % 1
+            bolha(atras, px + math.sin(z * 7 - pi2 * t * 2 + c * 2) * (2 + 9 * z) + (3 if px > X else -3) * z, py - 2 - z * (62 + nv * 9), 1.6 + z * (5 + nv * 2.2), (.75 + nv * .06) * (1 - z) ** .8)
+    for i in range(6 + nv * 4):                                             # baforada pela boca
+        z = q - .48 - i * .02; z = z / .5
+        if 0 < z < 1:
+            la = 1 if i % 2 or nv < 2 else -1
+            bolha(frente, X + la * (6 + 50 * z) + math.sin(i * 2.4) * 6 * z, 77 + dy - 26 * z * z + math.cos(i * 1.9) * 7 * z, 3 + z * (9 + nv * 2), .5 * (1 - z))
+    if nv >= 3:                                                             # escapa pelos olhos e pelo nariz
+        for i in range(12):
+            z = (t * vel + i / 12) % 1
+            for s in (-1, 1): bolha(frente, X + s * (13 + 9 * z) + math.sin(z * 6 + i) * 3, 44 + dy - z * 42, 2.5 + z * 7, (.3 + .14 * (nv - 3)) * (1 - z))
+    if nv == 4:                                                             # ambiente enfumacado no topo
+        for i in range(12): bolha(atras, (i * 11.8 + math.sin(pi2 * t * 2 + i) * 5), 5 + 4 * math.sin(i * 2.1 + pi2 * t * 3), 15, .34)
+    out = []; FUM, FUM2 = (150, 158, 172), (206, 210, 218)
+    for j in range(H):
+        l = []
+        for i in range(Wd):
+            p = [z for a in range(Q) for z in buf[j * Q + a][i * Q:i * Q + Q] if z]; a, b = min(1, atras[j][i]), min(.85, frente[j][i])
+            if len(p) * 2 >= Q * Q: c = tuple(round(sum(z) / len(p)) for z in zip(*p)); c = mix(c, FUM2, b * .8) if b > .04 else c
+            else: d = min(1, a + b); c = mix((16, 18, 22), mix(FUM, FUM2, d), round(d * 9) / 9 * .85) if d > .08 else None
+            l.append(c)
+        out.append(l)
+    return out
+def largura(rows): return round(rows * RAZAO)
+def gnomo(n, rows, nv=0):
+    """Linhas de terminal com a caveira (2 pixels por letra) """
+    f = n % FR
+    if (f, rows, nv) not in gcache:
+        if len(gcache) > FR * 6: gcache.clear()
+        px = caveira_px(f, rows, nv); o = []
+        for j in range(0, len(px), 2):
+            s, ant = '', None
+            for a, b in zip(px[j], px[j + 1]):
+                if a and b: est, ch = fg(a) + '\033[48;2;%d;%d;%dm' % b, '▀'
+                elif a or b: est, ch = Z + fg(a or b), '▀' if a else '▄'
+                else: est, ch = Z, ' '
+                s += (est if est != ant else '') + ch; ant = est
+            o.append(s + Z)
+        gcache[f, rows, nv] = o
+    return gcache[f, rows, nv]
+
+def desconectado(n, est, cols, rows, raiva=0):
+    tit, dica = {'unauthorized': ('Falta autorizar este computador', 'Desbloqueie a tela e toque em Permitir'),
+                 'offline': ('O celular não está respondendo', 'Tire e coloque o cabo de novo'),
+                 'lendo': ('Conectando ao celular', 'Só um instante')}.get(est, ('Cadê o celular?', 'Conecte o cabo e ligue a Depuração USB'))
+    bw = 26; pos = (math.sin(n / 10) + 1) / 2 * (bw - 1)
+    onda = ''.join(cor('━', BRASA if abs(i - pos) < 1 else AMBAR if abs(i - pos) < 2.5 else LINHA) for i in range(bw))
+    txt = [B + cor(tit + '.' * (n // 6 % 4) + ' ' * (3 - n // 6 % 4), OSSO), cor(dica, FRACO), '', onda, '', cor('Ctrl+C para sair', FRACO)]
+    alt = min(20, rows - 8, int((cols - 1) / RAZAO))
+    o = gnomo(n, alt, raiva) + [''] + txt if alt >= 10 else txt[:2] + txt[3:4]
+    o = [fit(l, cols) if vis(l) > cols else l for l in o]
+    return [''] * max(0, (rows - 1 - len(o)) // 2) + [' ' * max(0, (cols - vis(l)) // 2) + l for l in o]
+
+# ---------- execucao ----------
+class Leitor(threading.Thread):
+    def __init__(self, passo): super().__init__(daemon=True); self.passo = passo; self.est, self.dados = 'lendo', None
+    def run(self):
+        prev, modelo = None, 'Celular'
+        while True:
+            t = time.time()
+            try:
+                if prev is None:
+                    e = estado()
+                    if e != 'device': self.est, self.dados = e, None; time.sleep(1); continue
+                    self.est = 'lendo'; modelo = adb('shell', 'getprop ro.product.marketname', t=10).stdout.strip() or modelo
+                    prev = read(); time.sleep(1)
+                s = read(); taxas(prev, s); self.dados = (prev, s, modelo); prev = s
+                time.sleep(max(.5, self.passo - (time.time() - t)))
+            except Exception:
+                prev = None; self.dados = None; self.est = ''; time.sleep(.5)
+def main():
+    arg = sys.argv[1:]; nums = [x for x in arg if x.isdigit()]; passo = max(2, int(nums[0])) if nums else 3
+    if not shutil.which('adb'): sys.exit('adb não instalado')
+    if '--once' in arg:
+        if estado() != 'device': sys.exit('Celular não conectado ou não autorizado')
+        a = read(); time.sleep(1); s = read(); taxas(a, s)
+        nome = adb('shell', 'getprop ro.product.marketname').stdout.strip() or 'Celular'
+        print('\n'.join(painel(a, s, nome, shutil.get_terminal_size().columns))); return
+    def sair(*_): raise KeyboardInterrupt
+    for sg in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP): signal.signal(sg, sair)
+    demo = '--demo' in arg; lt = Leitor(passo)
+    if not demo: lt.start()
+    n, ult, lugar, rv = 0, None, None, 0
+    try:
+        sys.stdout.write('\033[?1049h\033[?25l\033[?7l')
+        while True:
+            c, r = shutil.get_terminal_size(); dd = lt.dados
+            alvo = n // (FR // 2) % 5 if demo else raiva_cpu(cpu(*dd[:2])) if dd else 0
+            if n % 5 == 0: rv += (alvo > rv) - (alvo < rv)  # sobe e desce um nivel por vez
+            if dd:
+                o = None
+                if (id(dd), c, r) != ult:
+                    ult = (id(dd), c, r); lugar = None
+                    alt = min(20, r - 1, int((c - 87) / RAZAO))  # ao lado do painel
+                    W = min(190, c - largura(alt) - 4) if alt >= 12 else c - 1
+                    o = painel(*dd, W + 1, r - 1)[:r - 1] + [cor(f'a cada {passo}s · Ctrl+C para sair', FRACO)]
+                    if alt >= 12: lugar = (alt, max(1, (min(r, len(o)) - alt) // 2), W + 2 + (c - W - 1 - largura(alt)) // 2)
+                    else:  # janela estreita: embaixo do painel, se couber
+                        alt = min(18, r - len(o) - 1, int((c - 1) / RAZAO))
+                        if alt >= 10: lugar = (alt, len(o) + 1, 1 + (c - largura(alt)) // 2)
+            else: ult = None; o = desconectado(n, '' if demo else lt.est, c, r, rv)
+            s = '' if o is None else '\033[H' + '\n'.join(l + '\033[K' for l in o[:r]) + '\033[J'
+            if dd and lugar: s += ''.join(f'\033[{lugar[1] + i};{lugar[2]}H{l}' for i, l in enumerate(gnomo(n, lugar[0], rv)))
+            if s: sys.stdout.write('\033[?2026h' + s + '\033[?2026l'); sys.stdout.flush()
+            n += 1; time.sleep(.1)
+    except KeyboardInterrupt: pass
+    finally: sys.stdout.write('\033[?7h\033[?25h\033[?1049l'); sys.stdout.flush()
+if __name__ == '__main__': main()
