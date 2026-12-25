@@ -1,6 +1,8 @@
-# Observabilidade Celular 💀🚬
+# fumacel 💀🚬
 
 Painel no terminal que mostra a saúde do seu Android em tempo real, pelo cabo USB. E tem uma caveira que fuma mais conforme o processador sobe.
+
+![Painel do fumacel com dados de exemplo](docs/painel.png)
 
 ![Caveira fumando em cinco níveis de uso do processador](docs/caveira.gif)
 
@@ -38,10 +40,10 @@ sudo apt install adb
 ## Uso
 
 ```sh
-celular          # painel ao vivo, a cada 3 segundos
-celular 5        # a cada 5 segundos
-celular --once   # mostra uma vez e sai
-celular --demo   # só a animação, sem precisar do celular
+fumacel          # painel ao vivo, a cada 3 segundos
+fumacel 5        # a cada 5 segundos
+fumacel --once   # mostra uma vez e sai
+fumacel --demo   # só a animação, sem precisar do celular
 ```
 
 `Ctrl+C` fecha.
@@ -53,3 +55,11 @@ O painel só lê dados e não altera nada no celular. As leituras ficam no seu c
 ## Compatibilidade
 
 Testado em um Redmi Note 14 com HyperOS 3 e 4 (Android 16 e 17). Outros aparelhos podem informar os sensores de um jeito diferente.
+
+## Contribuindo
+
+Pode usar, modificar e melhorar. Mande um pull request ou abra uma issue, de preferência dizendo o modelo do celular e a versão do Android.
+
+## Licença
+
+[MIT](LICENSE)
