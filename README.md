@@ -4,7 +4,7 @@
 
 Painel no terminal que mostra a saúde do seu Android em tempo real, pelo cabo USB. E tem uma caveira que fuma mais conforme o processador sobe.
 
-![Painel do fumacel com dados de exemplo](docs/painel.png)
+![Painel do fumacel com dados de exemplo](docs/graficos.png)
 
 ![Caveira fumando em cinco níveis de uso do processador](docs/caveira.gif)
 

@@ -6,7 +6,7 @@ A terminal dashboard that shows your Android phone's health in real time over US
 
 The name blends the Portuguese words *fumaça* (smoke) and *celular* (cell phone).
 
-![fumacel dashboard with sample data](docs/painel.png)
+![fumacel dashboard with sample data](docs/graficos.png)
 
 ![Skull smoking at five CPU load levels](docs/caveira.gif)
 
