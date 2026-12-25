@@ -1,5 +1,7 @@
 # fumacel 💀🚬
 
+**Português** · [English](README.en.md)
+
 Painel no terminal que mostra a saúde do seu Android em tempo real, pelo cabo USB. E tem uma caveira que fuma mais conforme o processador sobe.
 
 ![Painel do fumacel com dados de exemplo](docs/painel.png)
@@ -34,6 +36,8 @@ As cores vão de verde a vermelho conforme cada medidor chega perto do limite.
 
 ```sh
 sudo apt install adb
+git clone https://github.com/mataroh/fumacel.git
+cd fumacel
 ./instalar.sh
 ```
 
