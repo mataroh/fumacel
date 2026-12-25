@@ -66,8 +66,4 @@ Tested on a Redmi Note 14 running HyperOS 3 and 4 (Android 16 and 17). Other pho
 
 ## Contributing
 
-Feel free to use it, change it and improve it. Send a pull request or open an issue, ideally with your phone model and Android version.
-
-## License
-
-[MIT](LICENSE)
+Suggestions are welcome. Send a pull request or open an issue, ideally with your phone model and Android version.
